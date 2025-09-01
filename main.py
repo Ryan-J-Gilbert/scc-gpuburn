@@ -6,107 +6,98 @@ from datetime import datetime
 import pandas as pd
 import torch
 
-def query_gpu_stats():
+def query_single_gpu_stats(gpu_index):
     """
-    Run nvidia-smi query command and parse output.
-    Returns a list of dicts with keys:
-    ['timestamp', 'index', 'name', 'power_draw_watts', 'temp_gpu_c']
+    Query power, temperature, and utilization for a single physical GPU index.
+    Return dict with timestamp + fields, or None if fail.
     """
     timestamp = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
     query_fields = [
-        "index",
-        "name",
         "power.draw",
-        "temperature.gpu"
+        "temperature.gpu",
+        "utilization.gpu"
     ]
     cmd = [
         "nvidia-smi",
+        f"--id={gpu_index}",
         f"--query-gpu={','.join(query_fields)}",
         "--format=csv,noheader,nounits"
     ]
     try:
-        output = subprocess.check_output(cmd, encoding='utf-8')
-        # Each line corresponds to one GPU
-        gpu_stats = []
-        for line in output.strip().split('\n'):
-            parts = [x.strip() for x in line.split(',')]
-            gpu_info = {
-                "timestamp": timestamp,
-                "index": int(parts[0]),
-                "name": parts[1],
-                "power_draw_watts": float(parts[2]),
-                "temp_gpu_c": float(parts[3])
-            }
-            gpu_stats.append(gpu_info)
-        return gpu_stats
+        output = subprocess.check_output(cmd, encoding='utf-8').strip()
+        if not output:
+            return None
+        parts = output.split(', ')
+        return {
+            "timestamp": timestamp,
+            "index": gpu_index,
+            "power_draw_watts": float(parts[0]),
+            "temp_gpu_c": float(parts[1]),
+            "util_gpu_percent": float(parts[2])
+        }
     except subprocess.CalledProcessError as e:
-        print("Failed to run nvidia-smi:", e)
-        return []
+        print(f"Failed to run nvidia-smi for GPU {gpu_index}: {e}")
+        return None
 
-def monitor_gpus(interval_sec, duration_sec, stats_list, stop_event):
-    """
-    Poll nvidia-smi at interval_sec intervals, for duration_sec seconds or until stop_event is set.
-    Append results to stats_list.
-    """
+def monitor_single_gpu(interval_sec, duration_sec, gpu_index, stats_list, stop_event):
     start_time = time.time()
     while not stop_event.is_set() and (time.time() - start_time < duration_sec):
-        stats = query_gpu_stats()
-        if stats:
-            stats_list.extend(stats)
+        stat = query_single_gpu_stats(gpu_index)
+        if stat:
+            stats_list.append(stat)
         time.sleep(interval_sec)
 
-def run_gpu_load(duration_sec):
-    """
-    Run a heavy tensor operation on GPU to generate workload.
-    The workload runs for duration_sec seconds.
-    """
-    device = torch.device(int(os.getenv("CUDA_VISIBLE_DEVICES")) if torch.cuda.is_available() else "cpu")
-    # print("SOMETHING WRONG WITH ENV, MANUALLY SETTING!")
-    # device = torch.device(0)
-    if device.type == "cpu":
-        print("CUDA device not found. Exiting workload.")
-        return
-
-    print(f"Starting GPU load on device {device} for {duration_sec} seconds...")
-    # Pre-allocate large tensors for matrix multiplication
+def run_gpu_load(duration_sec, device):
+    print(f"Running GPU workload on device {device} for {duration_sec}s...")
     size = 2048
     a = torch.randn(size, size, device=device)
     b = torch.randn(size, size, device=device)
-
     start_time = time.time()
     while time.time() - start_time < duration_sec:
         c = torch.matmul(a, b)
-        # Optionally force synchronization to ensure workload is processed
         torch.cuda.synchronize()
-    print("GPU load completed.")
+    print("GPU workload complete.")
 
 def main():
-    monitor_interval = 2  # seconds between samples
-    load_duration = 60    # seconds GPU will work
-    cooldown_duration = 60 # seconds to monitor after workload ends
+    # Determine physical GPU index from CUDA_VISIBLE_DEVICES env var
+    cuda_visible = os.getenv("CUDA_VISIBLE_DEVICES")
+    if cuda_visible is None:
+        print("CUDA_VISIBLE_DEVICES is not set. Defaulting to GPU 0")
+        physical_gpu_index = 0
+    else:
+        # Assume CUDA_VISIBLE_DEVICES is comma-separated physical indices
+        # Monitor only the first listed device (as your workload runs on device 0 in this env)
+        physical_gpu_index = int(cuda_visible.split(",")[0])
 
-    all_stats = []
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cpu":
+        print("No CUDA device available - exiting.")
+        return
+
+    monitor_interval = 2
+    
+    load_duration = 120
+    cooldown_duration = 240
+
+    stats = []
     stop_event = threading.Event()
-
-    # Start monitoring thread that monitors throughout workload + cooldown
     total_monitor_time = load_duration + cooldown_duration
-    monitor_thread = threading.Thread(target=monitor_gpus,
-                                      args=(monitor_interval, total_monitor_time, all_stats, stop_event))
+
+    monitor_thread = threading.Thread(
+        target=monitor_single_gpu,
+        args=(monitor_interval, total_monitor_time, physical_gpu_index, stats, stop_event)
+    )
     monitor_thread.start()
 
-    # Run the GPU workload
-    run_gpu_load(load_duration)
+    run_gpu_load(load_duration, device)
 
-    print(f"GPU load finished. Continuing to monitor for cooldown ({cooldown_duration} seconds)...")
-    # Wait for cooldown period to finish monitoring
+    print(f"Workload finished, monitoring cooldown for {cooldown_duration}s...")
     monitor_thread.join()
 
-    print("Monitoring finished. Saving stats to gpu_stats.csv")
-
-    # Save results to CSV using pandas
-    df = pd.DataFrame(all_stats)
-    df.to_csv("gpu_stats.csv", index=False)
-    print("Saved gpu_stats.csv")
+    df = pd.DataFrame(stats)
+    filename = f"gpu{physical_gpu_index}_stats.csv"
+    df.to_csv(filename, index=False)
+    print(f"Stats saved to {filename}")
 
 if __name__ == "__main__":
     main()
